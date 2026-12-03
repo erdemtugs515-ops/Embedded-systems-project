@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RFID Access · Live</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <h1>RFID Access</h1>
+  <nav><a class="active" href="/">Live</a><a href="/admin">Admin</a><a href="/logout">Log out</a></nav>
+  <span id="conn" class="conn">connecting…</span>
+</header>
+
+<main class="wrap">
+  <div id="banner" class="banner" hidden>
+    <span id="bannerText"></span>
+    <button id="bannerClose">Dismiss</button>
+  </div>
+
+  <section class="tiles">
+    <div class="tile"><div class="n" id="tGranted">–</div><div class="l">Granted today</div></div>
+    <div class="tile"><div class="n" id="tDenied">–</div><div class="l">Denied today</div></div>
+    <div class="tile bad"><div class="n" id="tAlerts">–</div><div class="l">Alerts today</div></div>
+    <div class="tile"><div class="n" id="tReaders">–</div><div class="l">Readers online</div></div>
+    <div class="tile bad"><div class="n" id="tCloned">–</div><div class="l">Cards flagged as cloned</div></div>
+  </section>
+
+  <div class="cols">
+    <section class="panel">
+      <div class="panel-h"><h2>Event log</h2><div id="filters" class="chips"></div></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Time</th><th>Type</th><th>Event</th><th>Reader</th></tr></thead>
+          <tbody id="log"></tbody>
+        </table>
+      </div>
+    </section>
+    <aside class="side">
+      <section class="panel"><div class="panel-h"><h2>Readers</h2></div><ul id="readers" class="plain"></ul></section>
+      <section class="panel"><div class="panel-h"><h2>Active lockouts</h2></div><ul id="locks" class="plain"></ul></section>
+    </aside>
+  </div>
+</main>
+
+<script src="/static/common.js"></script>
+<script>
+const LOG_MAX = 300;
+const TYPES = ["unlock", "lock", "deny", "expiry", "key_write", "tamper", "lockout", "admin", "system"];
+let events = [];          // newest first
+let maxId = 0;
+let filter = null;        // null = all
+
+function renderFilters() {
+  const mk = (t, label) => `<span class="chip ${filter === t ? "on" : ""}" data-t="${t ?? ""}">${label}</span>`;
+  document.getElementById("filters").innerHTML =
+    mk(null, "all") + TYPES.map(t => mk(t, t.replace("_", " "))).join("");
+}
+document.getElementById("filters").addEventListener("click", e => {
+  const c = e.target.closest(".chip"); if (!c) return;
+  filter = c.dataset.t || null; renderFilters(); renderLog();
+});
+
+function renderLog() {
+  const rows = events.filter(e => !filter || e.type === filter);
+  document.getElementById("log").innerHTML = rows.length ? rows.map(e => `
+    <tr class="sev-${esc(e.severity)}">
+      <td class="nowrap muted">${esc(fmtTime(e.ts))}</td>
+      <td>${badge(e.type)}</td>
+      <td>${esc(e.message)}</td>
+      <td class="muted mono">${esc(e.reader || "")}</td>
+    </tr>`).join("") : `<tr><td colspan="4" class="empty">No events yet. Tap a card.</td></tr>`;
+}
+
+function addEvent(e) {
+  if (e.id <= maxId) return;
+  maxId = e.id;
+  events.unshift(e);
+  if (events.length > LOG_MAX) events.pop();
+  renderLog();
+  if (e.severity === "alert") showAlert(e);
+  scheduleStats();
+}
+
+function showAlert(e) {
+  document.getElementById("bannerText").textContent = `⚠ ${e.message}  (${fmtTime(e.ts)})`;
+  document.getElementById("banner").hidden = false;
+}
+document.getElementById("bannerClose").onclick = () => document.getElementById("banner").hidden = true;
+
+let statsTimer;
+function scheduleStats() { clearTimeout(statsTimer); statsTimer = setTimeout(loadStats, 300); }
+async function loadStats() {
+  try {
+    const s = await api("/api/stats");
+    tGranted.textContent = s.granted_today; tDenied.textContent = s.denied_today;
+    tAlerts.textContent = s.alerts_today; tCloned.textContent = s.cards_cloned;
+    const online = s.readers.filter(r => r.online).length;
+    tReaders.textContent = `${online}/${s.readers.length}`;
+    document.getElementById("readers").innerHTML = s.readers.length ? s.readers.map(r => `
+      <li><span class="mono">${esc(r.id)}</span>${badge(r.online ? "online" : "offline", r.online ? "ok" : "neutral")}</li>`).join("")
+      : `<li class="empty">No readers have connected yet.</li>`;
+    document.getElementById("locks").innerHTML = s.lockouts.length ? s.lockouts.map(l => `
+      <li><span><span class="mono">${esc(l.key)}</span> <span class="muted">${esc(l.scope)}</span></span>
+      <span class="muted nowrap">${Math.max(0, Math.round(l.until - s.now))}s left</span></li>`).join("")
+      : `<li class="empty">None</li>`;
+  } catch (err) { /* transient */ }
+}
+
+function connect() {
+  const es = new EventSource("/api/stream?since=" + maxId);
+  const conn = document.getElementById("conn");
+  es.onopen = () => { conn.textContent = "live"; conn.className = "conn live"; };
+  es.onerror = () => { conn.textContent = "reconnecting…"; conn.className = "conn down"; };
+  es.addEventListener("log", m => addEvent(JSON.parse(m.data)));
+}
+
+(async function init() {
+  renderFilters();
+  try {
+    events = await api("/api/events?limit=100");
+    maxId = events.length ? events[0].id : 0;
+  } catch (e) { /* fall through, stream will fill in */ }
+  renderLog(); loadStats(); setInterval(loadStats, 5000); connect();
+})();
+</script>
+</body>
+</html>

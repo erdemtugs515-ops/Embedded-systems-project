@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RFID Access · Admin</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <h1>RFID Access</h1>
+  <nav><a href="/">Live</a><a class="active" href="/admin">Admin</a><a href="/logout">Log out</a></nav>
+</header>
+
+<main class="wrap">
+  <section class="panel">
+    <div class="panel-h">
+      <h2>Cards</h2>
+      <div class="btns">
+        <button id="btnRead">Read a card</button>
+        <button id="btnNew" class="primary">+ New card</button>
+      </div>
+    </div>
+    <div id="cmd" class="notice" hidden></div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Name</th><th>UID</th><th>Status</th><th>Rule</th><th>Uses</th><th>Expires</th><th>Last used</th><th></th></tr></thead>
+        <tbody id="cards"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <div class="cols2">
+    <section class="panel">
+      <div class="panel-h"><h2>Rules</h2></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Name</th><th>Days</th><th>Hours</th><th></th></tr></thead>
+          <tbody id="rules"></tbody>
+        </table>
+      </div>
+      <form id="ruleForm" class="form" style="margin-top:14px">
+        <div class="grid2">
+          <label>New rule name <input name="name" required maxlength="64" placeholder="e.g. Night shift"></label>
+          <div class="grid2">
+            <label>From <input name="start_time" type="time" value="08:00" required></label>
+            <label>To <input name="end_time" type="time" value="17:00" required></label>
+          </div>
+        </div>
+        <div class="days" id="dayBoxes"></div>
+        <div><button class="primary" type="submit">Add rule</button></div>
+      </form>
+    </section>
+
+    <section class="panel">
+      <div class="panel-h"><h2>Active lockouts</h2><button id="btnClearAll" class="sm">Clear all</button></div>
+      <ul id="locks" class="plain"></ul>
+    </section>
+  </div>
+</main>
+
+<dialog id="cardDlg">
+  <form id="cardForm" class="form">
+    <h2 id="dlgTitle">Card</h2>
+    <label>Name <input name="name" required maxlength="64"></label>
+    <div class="grid2">
+      <label>Rule <select name="rule_id"></select></label>
+      <label>Max uses (blank = unlimited) <input name="max_uses" type="number" min="1"></label>
+    </div>
+    <div class="grid2">
+      <label>Expires on (blank = never) <input name="expires" type="date"></label>
+      <label>Uses so far <input name="use_count" type="number" min="0" value="0"></label>
+    </div>
+    <label style="display:flex;gap:8px;align-items:center;flex-direction:row;color:var(--text)">
+      <input name="enabled" type="checkbox" checked> Enabled</label>
+    <div class="btns" style="justify-content:flex-end">
+      <button type="button" id="dlgCancel">Cancel</button>
+      <button class="primary" type="submit">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="/static/common.js"></script>
+<script>
+const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+let cards = [], rules = [], editingId = null, pollTimer = null;
+const $ = id => document.getElementById(id);
+
+$("dayBoxes").innerHTML = DAYS.map((d, i) =>
+  `<label><input type="checkbox" value="${i}" checked> ${d}</label>`).join("");
+
+// ---------------------------------------------------------------- cards
+function statusBadges(c) {
+  const b = [];
+  if (!c.provisioned) b.push(badge("not written", "neutral"));
+  if (c.cloned) b.push(badge("cloned", "bad"));
+  if (!c.enabled) b.push(badge("disabled", "neutral"));
+  if (c.expired) b.push(badge("expired", "warn"));
+  if (c.exhausted) b.push(badge("limit reached", "warn"));
+  if (!b.length) b.push(badge("active", "ok"));
+  return b.join(" ");
+}
+
+function renderCards() {
+  $("cards").innerHTML = cards.length ? cards.map(c => `
+    <tr>
+      <td><strong>${esc(c.name)}</strong></td>
+      <td class="mono">${esc(c.uid || "—")}</td>
+      <td>${statusBadges(c)}</td>
+      <td>${esc(c.rule_name || "none")}</td>
+      <td>${c.use_count}${c.max_uses != null ? " / " + c.max_uses : ""}</td>
+      <td class="nowrap">${c.expires_at ? esc(new Date(c.expires_at * 1000).toLocaleDateString()) : "never"}</td>
+      <td class="nowrap muted">${esc(fmtTime(c.last_seen))}</td>
+      <td><div class="row-actions" data-id="${c.id}">
+        <button class="sm primary" data-act="write">${c.provisioned ? "Re-write" : "Write card"}</button>
+        ${c.cloned ? `<button class="sm" data-act="clear">Clear clone flag</button>` : ""}
+        <button class="sm" data-act="toggle">${c.enabled ? "Disable" : "Enable"}</button>
+        <button class="sm" data-act="edit">Edit</button>
+        <button class="sm danger" data-act="delete">Delete</button>
+      </div></td>
+    </tr>`).join("") : `<tr><td colspan="8" class="empty">No cards yet. Create one, then write it to a physical card.</td></tr>`;
+}
+
+$("cards").addEventListener("click", async e => {
+  const btn = e.target.closest("button[data-act]"); if (!btn) return;
+  const id = +btn.closest("[data-id]").dataset.id;
+  const card = cards.find(c => c.id === id);
+  try {
+    switch (btn.dataset.act) {
+      case "write":
+        await api(`/api/admin/cards/${id}/write`, {method: "POST", body: {}});
+        toast("Write queued. Tap the card on the reader."); startPolling(); break;
+      case "clear":
+        await api(`/api/admin/cards/${id}/clear-clone`, {method: "POST", body: {}}); toast("Clone flag cleared"); break;
+      case "toggle":
+        await api(`/api/admin/cards/${id}`, {method: "PATCH", body: {enabled: !card.enabled}}); break;
+      case "edit": openDialog(card); return;
+      case "delete":
+        if (!confirm(`Delete ${card.name}? The physical card will stop working.`)) return;
+        await api(`/api/admin/cards/${id}`, {method: "DELETE"}); break;
+    }
+    loadAll();
+  } catch (err) { toast(err.message); }
+});
+
+// --------------------------------------------------------- card dialog
+function openDialog(card) {
+  editingId = card ? card.id : null;
+  $("dlgTitle").textContent = card ? "Edit card" : "New card";
+  const f = $("cardForm");
+  f.elements.name.value = card ? card.name : "";
+  f.rule_id.innerHTML = `<option value="">No rule (always allowed)</option>` +
+    rules.map(r => `<option value="${r.id}">${esc(r.name)}</option>`).join("");
+  f.rule_id.value = card && card.rule_id != null ? card.rule_id : (rules.find(r => r.name === "Always")?.id ?? "");
+  f.max_uses.value = card && card.max_uses != null ? card.max_uses : "";
+  f.expires.value = card && card.expires_at ? new Date(card.expires_at * 1000).toLocaleDateString("sv-SE") : "";
+  f.use_count.value = card ? card.use_count : 0;
+  f.enabled.checked = card ? !!card.enabled : true;
+  $("cardDlg").showModal();
+}
+$("btnNew").onclick = () => openDialog(null);
+$("dlgCancel").onclick = () => $("cardDlg").close();
+$("cardForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const f = e.target;
+  const body = {
+    name: f.elements.name.value, rule_id: f.rule_id.value || null, enabled: f.enabled.checked,
+    max_uses: f.max_uses.value || null, use_count: +f.use_count.value || 0,
+    expires_at: f.expires.value ? new Date(f.expires.value + "T23:59:59").getTime() / 1000 : null,
+  };
+  try {
+    if (editingId) await api(`/api/admin/cards/${editingId}`, {method: "PATCH", body});
+    else await api("/api/admin/cards", {method: "POST", body});
+    $("cardDlg").close(); loadAll();
+  } catch (err) { toast(err.message); }
+});
+
+// ----------------------------------------------- reader commands (read/write)
+$("btnRead").onclick = async () => {
+  try { await api("/api/admin/read", {method: "POST", body: {}}); toast("Read queued. Tap a card on the reader."); startPolling(); }
+  catch (err) { toast(err.message); }
+};
+
+function describeCommand(c) {
+  const what = c.type === "write" ? `Writing ${c.card_name || "card"}` : "Reading a card";
+  const r = c.result || {};
+  if (c.status === "pending") return ["", `${what}: waiting for the reader to pick this up…`];
+  if (c.status === "active") return ["", `${what}: tap the card on the reader now.`];
+  if (c.status === "expired") return ["bad", `${what}: timed out, nobody tapped a card.`];
+  if (c.status === "failed") return ["bad", `${what} failed: ${r.error || "unknown error"}`];
+  if (c.type === "write") return ["ok", `${c.card_name} written to UID ${r.uid} (start counter ${r.counter}).`];
+  const mac = r.mac_valid ? "valid MAC" : "invalid MAC or blank card";
+  return ["ok", `UID ${r.uid}: ${mac}` + (r.counter != null ? `, counter ${r.counter}` : "") +
+    (r.card ? `, belongs to ${r.card}` : ", not registered")];
+}
+
+async function pollCommand() {
+  try {
+    const list = await api("/api/admin/commands");
+    const c = list[0], box = $("cmd");
+    if (!c || (Date.now() / 1000 - c.updated_at > 120 && !["pending", "active"].includes(c.status))) { box.hidden = true; return false; }
+    const [cls, text] = describeCommand(c);
+    box.className = "notice " + cls; box.textContent = text; box.hidden = false;
+    const busy = ["pending", "active"].includes(c.status);
+    if (!busy) loadAll();
+    return busy;
+  } catch (err) { return false; }
+}
+function startPolling() {
+  clearInterval(pollTimer);
+  const tick = async () => { if (!(await pollCommand())) clearInterval(pollTimer); };
+  pollTimer = setInterval(tick, 1000); tick();
+}
+
+// ---------------------------------------------------------------- rules
+function renderRules() {
+  $("rules").innerHTML = rules.map(r => `
+    <tr><td><strong>${esc(r.name)}</strong></td>
+      <td class="muted">${esc(r.days.split(",").filter(Boolean).map(d => DAYS[+d]).join(" "))}</td>
+      <td class="nowrap mono">${esc(r.start_time)}–${esc(r.end_time)}</td>
+      <td><div class="row-actions"><button class="sm danger" data-rid="${r.id}">Delete</button></div></td></tr>`).join("");
+}
+$("rules").addEventListener("click", async e => {
+  const b = e.target.closest("button[data-rid]"); if (!b) return;
+  if (!confirm("Delete this rule? Cards using it will have no time restriction.")) return;
+  try { await api(`/api/admin/rules/${b.dataset.rid}`, {method: "DELETE"}); loadAll(); } catch (err) { toast(err.message); }
+});
+$("ruleForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const f = e.target;
+  const days = [...f.querySelectorAll("#dayBoxes input:checked")].map(x => +x.value);
+  try {
+    await api("/api/admin/rules", {method: "POST", body: {name: f.elements.name.value, days, start_time: f.start_time.value, end_time: f.end_time.value}});
+    f.elements.name.value = ""; loadAll();
+  } catch (err) { toast(err.message); }
+});
+
+// ------------------------------------------------------------- lockouts
+async function loadLocks() {
+  const list = await api("/api/admin/lockouts");
+  $("locks").innerHTML = list.length ? list.map(l => `
+    <li><span><span class="mono">${esc(l.key)}</span> <span class="muted">${esc(l.scope)}, ${esc(l.reason || "")}</span></span>
+    <button class="sm" data-scope="${esc(l.scope)}" data-key="${esc(l.key)}">Clear</button></li>`).join("")
+    : `<li class="empty">No active lockouts.</li>`;
+}
+$("locks").addEventListener("click", async e => {
+  const b = e.target.closest("button[data-key]"); if (!b) return;
+  try { await api("/api/admin/lockouts/clear", {method: "POST", body: {scope: b.dataset.scope, key: b.dataset.key}}); loadAll(); }
+  catch (err) { toast(err.message); }
+});
+$("btnClearAll").onclick = async () => {
+  try { await api("/api/admin/lockouts/clear", {method: "POST", body: {}}); loadAll(); } catch (err) { toast(err.message); }
+};
+
+async function loadAll() {
+  try {
+    [cards, rules] = await Promise.all([api("/api/admin/cards"), api("/api/admin/rules")]);
+    renderCards(); renderRules(); await loadLocks();
+  } catch (err) { toast(err.message); }
+}
+loadAll(); setInterval(loadAll, 5000); pollCommand().then(b => b && startPolling());
+</script>
+</body>
+</html>
